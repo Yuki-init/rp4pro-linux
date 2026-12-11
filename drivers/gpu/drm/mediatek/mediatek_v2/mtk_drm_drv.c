@@ -18,6 +18,7 @@
 #include <linux/delay.h>
 #include <linux/component.h>
 #include <linux/iommu.h>
+#include <linux/kexec.h>
 #include <linux/of_address.h>
 #include <linux/of_platform.h>
 #include <linux/pm_runtime.h>
@@ -5889,6 +5890,18 @@ static void mtk_drm_shutdown(struct platform_device *pdev)
 {
 	struct mtk_drm_private *private = platform_get_drvdata(pdev);
 	struct drm_device *drm = private->drm;
+
+	/*
+	 * rp4pro: leave the display running across kexec.  This driver can only
+	 * adopt a pipe that is already scanning out (as LK leaves it, see
+	 * CONFIG_MTK_DISP_NO_LK in mtk_drm_drv.h): bringing it up from cold
+	 * leaves the panel black.  So the next kernel must find it on, and
+	 * after a clean shutdown it got CMDQ timeouts and a black screen.
+	 */
+	if (kexec_in_progress) {
+		DDPMSG("%s: kexec, leaving the display running\n", __func__);
+		return;
+	}
 
 	if (drm) {
 		DDPMSG("%s\n", __func__);
