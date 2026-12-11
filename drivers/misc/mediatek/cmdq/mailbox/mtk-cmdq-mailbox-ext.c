@@ -11,6 +11,7 @@
 #include <linux/errno.h>
 #include <linux/interrupt.h>
 #include <linux/iopoll.h>
+#include <linux/kexec.h>
 #include <linux/kernel.h>
 #include <linux/mailbox_controller.h>
 #include <linux/mailbox/mtk-cmdq-mailbox-ext.h>
@@ -2519,9 +2520,49 @@ static const struct of_device_id cmdq_of_ids[] = {
 	{}
 };
 
+/*
+ * rp4pro: stop every GCE thread before kexec.  The display is left running
+ * across kexec (mtk_drm_shutdown), but its CMDQ loops must not be: a thread
+ * still executing keeps raising this GCE's interrupt, and the next kernel's
+ * cmdq_irq_handler() returns early without clearing it while usage is 0, so
+ * the level interrupt storms and CPU0 soft-locks.  LK never runs the GCE, so
+ * an idle GCE is also what the next kernel expects.
+ */
+static void cmdq_shutdown(struct platform_device *pdev)
+{
+	struct cmdq *cmdq = platform_get_drvdata(pdev);
+	u32 val;
+	int i;
+
+	if (!kexec_in_progress || !cmdq)
+		return;
+
+	disable_irq(cmdq->irq);
+	if (clk_enable(cmdq->clock) < 0) {
+		cmdq_err("%s: gce clock enable failed", __func__);
+		return;
+	}
+	for (i = 0; i < ARRAY_SIZE(cmdq->thread); i++) {
+		void __iomem *t = cmdq->thread[i].base;
+
+		if (!t)
+			continue;
+		writel(0, t + CMDQ_THR_IRQ_ENABLE);
+		writel(CMDQ_THR_SUSPEND, t + CMDQ_THR_SUSPEND_TASK);
+		writel(CMDQ_THR_DISABLED, t + CMDQ_THR_ENABLE_TASK);
+		writel(CMDQ_THR_DO_WARM_RESET, t + CMDQ_THR_WARM_RESET);
+		readl_poll_timeout_atomic(t + CMDQ_THR_WARM_RESET, val,
+					  !(val & CMDQ_THR_DO_WARM_RESET), 0, 10);
+		writel(0, t + CMDQ_THR_IRQ_STATUS);
+	}
+	cmdq_msg("%s: gce %pa threads stopped for kexec", __func__,
+		 &cmdq->base_pa);
+}
+
 static struct platform_driver cmdq_drv = {
 	.probe = cmdq_probe,
 	.remove = cmdq_remove,
+	.shutdown = cmdq_shutdown,
 	.driver = {
 		.name = CMDQ_DRIVER_NAME,
 		.pm = &cmdq_pm_ops,
