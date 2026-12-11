@@ -782,12 +782,12 @@ static DECLARE_WORK(mtk_vblank_qos_work, mtk_vblank_qos_work_fn);
 
 /*
  * rp4pro: knobs for the request, writable in
- * /sys/module/mediatek_drm/parameters: the latency in us (0 = no request,
- * the default: everything new is off until switched on; the fork used 100)
+ * /sys/module/mediatek_drm/parameters: the latency in us (0 = no request;
+ * default 100 here, needed for 60 fps on the panel; upstream defaults to 0)
  * and the CRTCs it applies to (bit 0 = built-in panel, bit 1 = DP; default
  * panel only).  A write takes effect at once (and at every vblank on/off).
  */
-static int rp4_vblank_qos_us;
+static int rp4_vblank_qos_us = MTK_VBLANK_CPU_LATENCY_US;
 static uint rp4_vblank_qos_crtcs = BIT(0);
 
 static int rp4_vblank_qos_param_set(const char *val,
@@ -812,7 +812,7 @@ static const struct kernel_param_ops rp4_vblank_qos_crtcs_ops = {
 };
 module_param_cb(rp4_vblank_qos_us, &rp4_vblank_qos_us_ops,
 		&rp4_vblank_qos_us, 0644);
-MODULE_PARM_DESC(rp4_vblank_qos_us, "CPU wake-latency limit in us while vblank is on (default 0 = off; " __stringify(MTK_VBLANK_CPU_LATENCY_US) " = the fork's value)");
+MODULE_PARM_DESC(rp4_vblank_qos_us, "CPU wake-latency limit in us while vblank is on (0 = off, default " __stringify(MTK_VBLANK_CPU_LATENCY_US) ")");
 module_param_cb(rp4_vblank_qos_crtcs, &rp4_vblank_qos_crtcs_ops,
 		&rp4_vblank_qos_crtcs, 0644);
 MODULE_PARM_DESC(rp4_vblank_qos_crtcs, "CRTC mask for the vblank latency request (1 = panel, 2 = DP; default 1)");
