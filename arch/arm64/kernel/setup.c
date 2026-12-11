@@ -349,6 +349,16 @@ static struct property chopin_devinfo_static_prop = {
 	.name = "chopin,devinfo-static",
 };
 
+/*
+ * rp4pro: /chosen/rp4,kexec-id is set by the boot_b initramfs loader in the
+ * tree it hands a kexec'd kernel.  The embedded tree replaces that tree, so
+ * carry the property over like atag,devinfo: its presence in the live tree
+ * tells user space (initramfs, rp4-kexec-confirm) that this boot is a kexec.
+ */
+#define RP4_KEXEC_ID_MAX	64
+static char rp4_kexec_id[RP4_KEXEC_ID_MAX];
+static int rp4_kexec_id_len;
+
 static int __init chopin_lk_devinfo_node(unsigned long node, const char *uname,
 					 int depth, void *data)
 {
@@ -357,6 +367,13 @@ static int __init chopin_lk_devinfo_node(unsigned long node, const char *uname,
 
 	if (depth != 1 || (strcmp(uname, "chosen") && strcmp(uname, "chosen@0")))
 		return 0;
+
+	prop = of_get_flat_dt_prop(node, "rp4,kexec-id", &len);
+	if (prop && len > 0 && len <= RP4_KEXEC_ID_MAX) {
+		memcpy(rp4_kexec_id, prop, len);
+		rp4_kexec_id[len - 1] = '\0';
+		rp4_kexec_id_len = len;
+	}
 
 	prop = of_get_flat_dt_prop(node, "atag,devinfo", &len);
 	if (!prop)
@@ -455,6 +472,34 @@ err_mark_static:
 	return 0;
 }
 early_initcall(chopin_restore_lk_devinfo);
+
+static int __init rp4_restore_kexec_id(void)
+{
+	struct device_node *chosen;
+	struct property *prop;
+
+	if (!rp4_kexec_id_len)
+		return 0;
+	chosen = of_find_node_by_path("/chosen");
+	if (!chosen)
+		return 0;
+	prop = kzalloc_obj(*prop);
+	if (prop) {
+		prop->name = kstrdup("rp4,kexec-id", GFP_KERNEL);
+		prop->value = kmemdup(rp4_kexec_id, rp4_kexec_id_len, GFP_KERNEL);
+		prop->length = rp4_kexec_id_len;
+		if (prop->name && prop->value && !of_update_property(chosen, prop)) {
+			pr_info("rp4pro: booted by kexec (id %s)\n", rp4_kexec_id);
+		} else {
+			kfree(prop->name);
+			kfree(prop->value);
+			kfree(prop);
+		}
+	}
+	of_node_put(chosen);
+	return 0;
+}
+early_initcall(rp4_restore_kexec_id);
 
 void __init __no_sanitize_address setup_arch(char **cmdline_p)
 {
