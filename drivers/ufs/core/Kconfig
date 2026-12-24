@@ -57,6 +57,22 @@ config SCSI_UFS_RP4PRO_BOOTA_WINDOW
 	  second of two windows (wp2_first_lba/wp2_last_lba).
 	  If unsure, say N.
 
+config SCSI_UFS_RP4PRO_BOOTB_WINDOW
+	bool "Retroid Pocket 4 Pro: write window on the GPT partition boot_b"
+	depends on SCSI_UFS_RP4PRO_RO_LOCK && !SCSI_UFS_RP4PRO_BOOTA_WINDOW
+	help
+	  TekNix kernel updates from Linux (not for upstream).  As
+	  SCSI_UFS_RP4PRO_BOOTA_WINDOW, for the GPT partition named boot_b,
+	  the slot that holds the Linux boot image: the RO lock opens one
+	  write window there, found by name (primary and backup GPT valid
+	  and agreeing, the name exactly once, no overlap), so a running
+	  system can write its next boot image (teknix-flash-boot).  Every
+	  other LBA, LU, opcode and query or descriptor write stays refused.
+	  Cannot be combined with the boot_a window.  With
+	  SCSI_UFS_RP4PRO_USERDATA_WINDOW as well, boot_b is the second
+	  window.
+	  If unsure, say N.
+
 config SCSI_UFS_RP4PRO_USERDATA_WINDOW
 	bool "Retroid Pocket 4 Pro: write window on the GPT partition userdata"
 	depends on SCSI_UFS_RP4PRO_RO_LOCK
@@ -74,7 +90,7 @@ config SCSI_UFS_RP4PRO_USERDATA_WINDOW
 	  If unsure, say N.
 
 config SCSI_UFS_RP4PRO_GPT_WINDOWS
-	def_bool SCSI_UFS_RP4PRO_BOOTA_WINDOW || SCSI_UFS_RP4PRO_USERDATA_WINDOW
+	def_bool SCSI_UFS_RP4PRO_BOOTA_WINDOW || SCSI_UFS_RP4PRO_BOOTB_WINDOW || SCSI_UFS_RP4PRO_USERDATA_WINDOW
 	select CRC32
 
 config SCSI_UFS_RP4PRO_SLEEP

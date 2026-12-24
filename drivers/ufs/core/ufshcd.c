@@ -218,8 +218,8 @@ MODULE_PARM_DESC(remove_powerdown, "rp4pro: on unbind/rmmod put the device in Po
 
 /*
  * rp4pro: with the RO lock the windows are not compiled in.  They are the
- * GPT partitions named userdata (window 1) and boot_a (window 2; window 1 when
- * userdata is not configured), found on the first enabled, non-boot LU whose
+ * GPT partitions named userdata (window 1) and boot_a or boot_b (window 2;
+ * window 1 when userdata is not configured), found on the first enabled, non-boot LU whose
  * GPT names them, when that LU is configured (ufshcd_sdev_configure: after
  * INQUIRY, before sd attaches, so MODE SENSE already reports the result).
  * They are set once and can only be withdrawn afterwards, never moved or
@@ -12329,12 +12329,17 @@ static int __init ufshcd_core_init(void)
 		 * names on the user-data LU, found when that LU is configured
 		 * (ufshcd_rp4_find_windows); until then nothing is writable.
 		 */
-		if (IS_ENABLED(CONFIG_SCSI_UFS_RP4PRO_USERDATA_WINDOW)) {
-			rp4_win_names[0] = "userdata";
-			if (IS_ENABLED(CONFIG_SCSI_UFS_RP4PRO_BOOTA_WINDOW))
-				rp4_win_names[1] = "boot_a";
-		} else if (IS_ENABLED(CONFIG_SCSI_UFS_RP4PRO_BOOTA_WINDOW)) {
-			rp4_win_names[0] = "boot_a";
+		{
+			const char *boot =
+				IS_ENABLED(CONFIG_SCSI_UFS_RP4PRO_BOOTB_WINDOW) ? "boot_b" :
+				IS_ENABLED(CONFIG_SCSI_UFS_RP4PRO_BOOTA_WINDOW) ? "boot_a" : NULL;
+
+			if (IS_ENABLED(CONFIG_SCSI_UFS_RP4PRO_USERDATA_WINDOW)) {
+				rp4_win_names[0] = "userdata";
+				rp4_win_names[1] = boot;
+			} else {
+				rp4_win_names[0] = boot;
+			}
 		}
 		if (rp4_win_names[0]) {
 			pr_info("ufshcd_core: rp4pro ro lock: write guard locked on, write windows by GPT name: %s%s%s, none open until the LU holding them is read\n",
