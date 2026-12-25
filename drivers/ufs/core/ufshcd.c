@@ -6098,6 +6098,18 @@ static void ufshcd_rp4_find_windows(struct ufs_hba *hba, struct scsi_device *sde
 		wp_last_lba = rp4_win_names[0] ? win[0].last : 0;
 		wp2_first_lba = rp4_win_names[1] ? win[1].first : 0;
 		wp2_last_lba = rp4_win_names[1] ? win[1].last : 0;
+		/*
+		 * misc: only the 4 KiB that hold the bootloader_control record
+		 * (misc + 0x800), never the rest of the partition.
+		 */
+		if (IS_ENABLED(CONFIG_SCSI_UFS_RP4PRO_MISC_WINDOW) && rp4_win_names[1] &&
+		    !strcmp(rp4_win_names[1], "misc")) {
+			u64 blocks = io.block_size && io.block_size <= 4096 ?
+				     4096 / io.block_size : 1;
+
+			if (wp2_last_lba - wp2_first_lba + 1 > blocks)
+				wp2_last_lba = wp2_first_lba + blocks - 1;
+		}
 		rp4_win_lun = lun;
 		rp4_win_state = RP4_WIN_LOCKED;
 		if (rp4_win_names[1])
@@ -12337,6 +12349,9 @@ static int __init ufshcd_core_init(void)
 			if (IS_ENABLED(CONFIG_SCSI_UFS_RP4PRO_USERDATA_WINDOW)) {
 				rp4_win_names[0] = "userdata";
 				rp4_win_names[1] = boot;
+			} else if (IS_ENABLED(CONFIG_SCSI_UFS_RP4PRO_MISC_WINDOW)) {
+				rp4_win_names[0] = boot;
+				rp4_win_names[1] = "misc";	/* cut to its first 4 KiB below */
 			} else {
 				rp4_win_names[0] = boot;
 			}

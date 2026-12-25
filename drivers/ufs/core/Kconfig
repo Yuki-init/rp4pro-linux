@@ -73,6 +73,20 @@ config SCSI_UFS_RP4PRO_BOOTB_WINDOW
 	  window.
 	  If unsure, say N.
 
+config SCSI_UFS_RP4PRO_MISC_WINDOW
+	bool "Retroid Pocket 4 Pro: second write window on the first 4 KiB of misc"
+	depends on SCSI_UFS_RP4PRO_BOOTB_WINDOW && !SCSI_UFS_RP4PRO_USERDATA_WINDOW
+	help
+	  TekNix "Reboot to Android" (not for upstream).  With the boot_b
+	  window, a second window on the GPT partition named misc, found by
+	  name as boot_b is (same rules, same LU), but cut to its first
+	  4 KiB: the block that holds the AOSP bootloader_control record
+	  (misc + 0x800), which chooses the slot the bootloader starts.  A
+	  running system can then switch the next boot to Android (slot a).
+	  The rest of misc (the bootloader message, vendor space) and every
+	  other LBA, LU, opcode and query or descriptor write stays refused.
+	  If unsure, say N.
+
 config SCSI_UFS_RP4PRO_USERDATA_WINDOW
 	bool "Retroid Pocket 4 Pro: write window on the GPT partition userdata"
 	depends on SCSI_UFS_RP4PRO_RO_LOCK
