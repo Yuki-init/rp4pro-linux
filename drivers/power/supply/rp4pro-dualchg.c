@@ -152,6 +152,7 @@
 #define DC_HV_BAD_MS		10000	/* MT6360 not following 9 V this long = fault */
 #define DC_HV_SHORT_MS		60000	/* a 9 V contract ending by itself this soon ... */
 #define DC_HV_SHORT_MAX		2	/* ... this often within DC_FAULT_WINDOW_MS = fault */
+#define DC_HV_DROP_MS		2000	/* source back this soon: it dropped out, not replugged */
 #define DC_HV_GONE_MS		30000	/* no source this long = unplugged, new session */
 #define DC_HV_SLEEP_MS		2000	/* wait this long for 5 V before a system sleep */
 #define DC_HV_SLEEP_STEP_MS	100
@@ -205,9 +206,9 @@ struct rp4pro_dualchg {
 	u8 reg09;
 	struct dc_in in;
 	/* PD 9 V */
-	bool hv_allow, hv_block, hv_lock, hv_on, hv_bad, gone;
+	bool hv_allow, hv_block, hv_lock, hv_on, hv_bad, hv_drop, gone;
 	const char *hv_reason;
-	unsigned long hv_on_t, hv_bad_t, gone_t;
+	unsigned long hv_on_t, hv_bad_t, hv_drop_t, gone_t;
 	unsigned long hv_short_t[DC_HV_SHORT_MAX], hv_fall_t[DC_HV_LOCK_MAX];
 	unsigned int hv_short_idx, hv_shorts, hv_fall_idx, hv_falls, hv_falls_total;
 	int pd_ret;
@@ -731,18 +732,34 @@ static const char *dc_hv_mt6360(struct dc_in *in)
 	return NULL;
 }
 
+/* a 9 V contract that ended by itself soon after it began */
+static void dc_hv_short(struct rp4pro_dualchg *dc)
+{
+	unsigned long now = jiffies, oldest;
+
+	dc->hv_short_t[dc->hv_short_idx] = now;
+	dc->hv_short_idx = (dc->hv_short_idx + 1) % DC_HV_SHORT_MAX;
+	oldest = dc->hv_short_t[dc->hv_short_idx];
+	if (dc->hv_shorts < DC_HV_SHORT_MAX)
+		dc->hv_shorts++;
+	if (dc->hv_shorts >= DC_HV_SHORT_MAX &&
+	    time_before_eq(now, oldest + msecs_to_jiffies(DC_FAULT_WINDOW_MS)))
+		dc_hv_off(dc, "hv_unstable", true);
+}
+
 /* once per poll, after the SGM step, on the inputs that step read */
 static void dc_pd_step(struct rp4pro_dualchg *dc)
 {
 	struct dc_in *in = &dc->in;
-	unsigned long now = jiffies, oldest;
-	bool hv = dc_hv(in), present, allow;
+	bool hv = dc_hv(in), online = in->tcpm_ok && in->tcpm_online > 0, present, allow;
+	unsigned long now = jiffies;
 	const char *bad;
 
 	if (xchg(&dc_pd_reset, false)) {
 		dc->hv_lock = false;
 		dc->hv_block = false;
 		dc->hv_falls = dc->hv_shorts = 0;
+		dc->hv_drop = false;
 	}
 
 	/* no source for DC_HV_GONE_MS (hard resets are far shorter) = new session */
@@ -766,6 +783,16 @@ static void dc_pd_step(struct rp4pro_dualchg *dc)
 		dc_hv_off(dc, "charger_fault", hv);
 	if (in->vbat_ok && in->vbat_uv > DC_HV_VBAT_MAX_UV)
 		dc_hv_off(dc, "vbat_high", hv);
+
+	/*
+	 * The source went away with a 9 V contract: a hard reset or a bad charger
+	 * is back within DC_HV_DROP_MS, a hand that unplugs it is not.
+	 */
+	if (dc->hv_drop && online) {
+		dc->hv_drop = false;
+		if (time_before_eq(now, dc->hv_drop_t + msecs_to_jiffies(DC_HV_DROP_MS)))
+			dc_hv_short(dc);
+	}
 
 	if (hv) {
 		if (in->tcpm_online != DC_TCPM_FIXED_ONLINE || !dc_is_9v(in->tcpm_uv))
@@ -792,14 +819,12 @@ static void dc_pd_step(struct rp4pro_dualchg *dc)
 		/* a 9 V contract that ended by itself (not our fallback) within a minute */
 		if (dc->hv_on && dc->hv_allow &&
 		    time_before(now, dc->hv_on_t + msecs_to_jiffies(DC_HV_SHORT_MS))) {
-			dc->hv_short_t[dc->hv_short_idx] = now;
-			dc->hv_short_idx = (dc->hv_short_idx + 1) % DC_HV_SHORT_MAX;
-			oldest = dc->hv_short_t[dc->hv_short_idx];
-			if (dc->hv_shorts < DC_HV_SHORT_MAX)
-				dc->hv_shorts++;
-			if (dc->hv_shorts >= DC_HV_SHORT_MAX &&
-			    time_before_eq(now, oldest + msecs_to_jiffies(DC_FAULT_WINDOW_MS)))
-				dc_hv_off(dc, "hv_unstable", true);
+			if (online) {
+				dc_hv_short(dc);
+			} else {
+				dc->hv_drop = true;
+				dc->hv_drop_t = now;
+			}
 		}
 		dc->hv_on = false;
 	}
@@ -903,6 +928,7 @@ static void dc_suspend_5v(struct rp4pro_dualchg *dc)
 	/* our own doing: not a 9 V contract that ended by itself */
 	dc->hv_on = false;
 	dc->hv_bad = false;
+	dc->hv_drop = false;	/* jiffies stand still in the sleep */
 	mutex_unlock(&dc->lock);
 
 	for (;;) {
