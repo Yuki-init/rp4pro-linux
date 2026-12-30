@@ -24,8 +24,9 @@
  * under mainline (the bootloaders start it; nothing in mainline stops it), so
  * when it is seen counting the driver reports current_now / current_avg /
  * charge_now / charge_counter / charge_full and derives the capacity from the
- * counter instead (rp4pro_gauge_math.h): an OCV estimate (I x R compensated)
- * as the starting point, then charge from FG_CAR, re-anchored at the
+ * counter instead (rp4pro_gauge_math.h): an OCV estimate (I x R compensated),
+ * followed for RP4G_SETTLE_S because of the boot's load peak, as the starting
+ * point, then charge from FG_CAR, re-anchored at the
  * charger's Full and after RP4G_REST_S at rest, with a low-voltage guard.
  * Gauge access is read only except for the latch handshake that every vendor
  * read does (FGADC_CON1 SW_READ_PRE / SW_CLEAR); no gauge, charger or
@@ -228,6 +229,7 @@ static const char * const rp4_fg_anchor_name[] = {
 	[RP4G_ANCHOR_FULL] = "charger full",
 	[RP4G_ANCHOR_REST] = "rest OCV",
 	[RP4G_ANCHOR_LOW] = "low-voltage guard",
+	[RP4G_ANCHOR_SETTLED] = "settled OCV",
 };
 
 /*
@@ -277,7 +279,9 @@ static bool rp4_fg_update(struct rp4_bat *bat)
 	bat->t_prev_ns += (u64)in.dt_s * NSEC_PER_SEC;
 	bat->nter_prev = r.nter;
 
-	ocv_uv = rp4g_ocv_uv(bat->vavg_uv, bat->ibat_ua, bat->r_bat_uohm);
+	/* vbat_uv, not the average: it was read just before the current */
+	ocv_uv = rp4g_ocv_push(&bat->cc, rp4g_ocv_uv(bat->vbat_uv, bat->ibat_ua,
+						     bat->r_bat_uohm));
 	ocv_bp = rp4g_ocv2bp(bat->ocv, bat->ocv_n, ocv_uv);
 	anchor = rp4g_step(&bat->cc, &bat->cal, &in, ocv_bp);
 	if (anchor != RP4G_ANCHOR_NONE)
@@ -335,6 +339,10 @@ static int rp4_bat_estimate(struct rp4_bat *bat)
 	else if (bat->status == POWER_SUPPLY_STATUS_DISCHARGING)
 		uv += dis >= 0 ? dis : bat->dischg_offset_uv;
 
+	/* gauge current known (first sample): the real I x R, not an offset */
+	if (bat->fg_seen && !bat->fg_dead)
+		uv = rp4g_ocv_uv(bat->vavg_uv, bat->ibat_ua, bat->r_bat_uohm);
+
 	return clamp(power_supply_batinfo_ocv2cap(bat->info, uv, 25), 0, 100);
 }
 
@@ -375,7 +383,7 @@ static int rp4_bat_filter(struct rp4_bat *bat, int cap, int est)
 static void rp4_bat_update(struct rp4_bat *bat, bool initial)
 {
 	int uv, old_status, old_cap, i, ret;
-	bool old_online, changed;
+	bool old_online, changed, settling;
 	u64 now;
 
 	mutex_lock(&bat->lock);
@@ -392,8 +400,10 @@ static void rp4_bat_update(struct rp4_bat *bat, bool initial)
 	now = ktime_get_boottime_ns();
 	if (!initial && (bat->status != old_status ||
 			 now - bat->t_upd_ns >
-			 3ULL * NSEC_PER_MSEC * clamp(poll_ms, 1000U, 600000U)))
+			 3ULL * NSEC_PER_MSEC * clamp(poll_ms, 1000U, 600000U))) {
 		bat->nsamples = bat->idx = 0;
+		rp4g_ocv_reset(&bat->cc);
+	}
 	bat->t_upd_ns = now;
 
 	for (i = 0; i < (initial ? RP4_BAT_SAMPLES : 1); i++) {
@@ -405,10 +415,11 @@ static void rp4_bat_update(struct rp4_bat *bat, bool initial)
 		rp4_bat_push(bat, uv);
 	}
 
+	settling = !bat->cc.anchored || bat->cc.settling;
 	if (bat->nsamples && rp4_fg_update(bat)) {
 		/* coulomb counter: the filter only smooths the anchor jumps */
 		bat->est = rp4g_report_pct(&bat->cc, rp4_fg_chg(bat->status));
-		if (bat->cap < 0)
+		if (bat->cap < 0 || settling)
 			bat->cap = bat->est;
 		else if (bat->est > bat->cap)
 			bat->cap = min(bat->cap + RP4_BAT_STEP, bat->est);

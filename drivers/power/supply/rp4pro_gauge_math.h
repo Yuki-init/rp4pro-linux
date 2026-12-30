@@ -43,6 +43,14 @@ static inline s64 div64_s64(s64 a, s64 b) { return a / b; }
 /* rest: average current below this for RP4G_REST_S re-anchors on the OCV */
 #define RP4G_REST_UA		30000
 #define RP4G_REST_S		1800
+/*
+ * Start: the first samples fall into the boot's load peak (2.4 A and more), so
+ * the charge follows the OCV average for RP4G_SETTLE_S before counting starts
+ * from it.  The average holds RP4G_OCV_SAMPLES, less than the settle time, so
+ * the peak has left it by then.
+ */
+#define RP4G_SETTLE_S		90
+#define RP4G_OCV_SAMPLES	6
 /* low-voltage guard: OCV says below 5 % but the counter says more */
 #define RP4G_LOW_BP		500
 #define RP4G_LOW_STEP_BP	100
@@ -140,6 +148,10 @@ struct rp4g_state {
 	s64 rest_s;		/* seconds of rest so far */
 	u32 car_prev;
 	bool anchored;		/* charge_nah has a starting point */
+	bool settling;		/* charge_nah still follows the OCV */
+	int settle_s;		/* seconds since the first sample */
+	int ocv_uv[RP4G_OCV_SAMPLES];
+	int ocv_cnt, ocv_idx;
 	int last_anchor;	/* RP4G_ANCHOR_*, for the log */
 	int iavg_ua;		/* average current of the last interval */
 };
@@ -150,6 +162,7 @@ enum {
 	RP4G_ANCHOR_FULL,	/* charger reported done */
 	RP4G_ANCHOR_REST,	/* OCV after RP4G_REST_S at rest */
 	RP4G_ANCHOR_LOW,	/* low-voltage guard pulled the counter down */
+	RP4G_ANCHOR_SETTLED,	/* start value final, counting from here */
 };
 
 /* one sample of the hardware */
@@ -161,6 +174,31 @@ struct rp4g_in {
 	enum rp4g_chg chg;
 };
 
+/*
+ * Average of the last OCV values.  Each one must come from a voltage and a
+ * current read together: an averaged voltage with a momentary current is off
+ * by the resistance times whatever the load did in between.
+ */
+static inline int rp4g_ocv_push(struct rp4g_state *s, int ocv_uv)
+{
+	s64 sum = 0;
+	int i;
+
+	s->ocv_uv[s->ocv_idx] = ocv_uv;
+	s->ocv_idx = (s->ocv_idx + 1) % RP4G_OCV_SAMPLES;
+	if (s->ocv_cnt < RP4G_OCV_SAMPLES)
+		s->ocv_cnt++;
+	for (i = 0; i < s->ocv_cnt; i++)
+		sum += s->ocv_uv[i];
+	return (int)div_s64(sum, s->ocv_cnt);
+}
+
+static inline void rp4g_ocv_reset(struct rp4g_state *s)
+{
+	s->ocv_cnt = 0;
+	s->ocv_idx = 0;
+}
+
 static inline s64 rp4g_bp2nah(int bp, s64 q_full_nah)
 {
 	return div_s64(q_full_nah * bp, RP4G_BP_FULL);
@@ -168,7 +206,7 @@ static inline s64 rp4g_bp2nah(int bp, s64 q_full_nah)
 
 /*
  * Advance the counter by one sample.  ocv_bp = OCV-table estimate for the
- * compensated voltage of this sample (rp4g_ocv2bp(rp4g_ocv_uv(...))).
+ * averaged OCV (rp4g_ocv2bp(rp4g_ocv_push(rp4g_ocv_uv(...)))).
  * Returns the anchor applied in this step (RP4G_ANCHOR_NONE if none).
  */
 static inline int rp4g_step(struct rp4g_state *s, const struct rp4g_cal *c,
@@ -181,6 +219,8 @@ static inline int rp4g_step(struct rp4g_state *s, const struct rp4g_cal *c,
 		s->charge_nah = rp4g_bp2nah(ocv_bp, s->q_full_nah);
 		s->car_prev = in->car;
 		s->anchored = true;
+		s->settling = true;
+		s->settle_s = 0;
 		s->rest_s = 0;
 		s->iavg_ua = in->i_ua;
 		s->last_anchor = RP4G_ANCHOR_BOOT;
@@ -201,7 +241,15 @@ static inline int rp4g_step(struct rp4g_state *s, const struct rp4g_cal *c,
 
 	if (in->chg == RP4G_FULL) {
 		s->charge_nah = s->q_full_nah;
+		s->settling = false;
 		anchor = RP4G_ANCHOR_FULL;
+	} else if (s->settling) {
+		s->charge_nah = rp4g_bp2nah(ocv_bp, s->q_full_nah);
+		s->settle_s += in->dt_s;
+		if (s->settle_s >= RP4G_SETTLE_S) {
+			s->settling = false;
+			anchor = RP4G_ANCHOR_SETTLED;
+		}
 	} else if (s->rest_s >= RP4G_REST_S) {
 		s->charge_nah = rp4g_bp2nah(ocv_bp, s->q_full_nah);
 		s->rest_s = 0;
