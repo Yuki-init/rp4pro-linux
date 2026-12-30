@@ -1131,6 +1131,16 @@ void glBusRelease(void *pvData)
 {
 }
 
+/*
+ * rp4pro local: the vendor driver always lets the WLAN interrupts wake the
+ * system.  The firmware raises them on its own account too, also with WoWLAN
+ * off, so a suspend was ended within 2 s.  Without wake-up they wait for the
+ * resume.  Y is needed for WoWLAN.
+ */
+static bool irq_wake;
+module_param(irq_wake, bool, 0444);
+MODULE_PARM_DESC(irq_wake, "Let the WLAN interrupts wake the system (default N)");
+
 /*----------------------------------------------------------------------------*/
 /*!
  * \brief Setup bus interrupt operation and interrupt handler for os.
@@ -1195,7 +1205,7 @@ int32_t glBusSetIrq(void *pvData, void *pfnIsr, void *pvCookie)
 				prHifInfo->u4IrqId, ret);
 		goto exit;
 	}
-	en_wake_ret = enable_irq_wake(prHifInfo->u4IrqId);
+	en_wake_ret = irq_wake ? enable_irq_wake(prHifInfo->u4IrqId) : 0;
 	if (en_wake_ret)
 		DBGLOG(INIT, INFO, "enable_irq_wake(%u) ERROR(%d)\n",
 				prHifInfo->u4IrqId, en_wake_ret);
@@ -1212,7 +1222,7 @@ int32_t glBusSetIrq(void *pvData, void *pfnIsr, void *pvCookie)
 		goto exit;
 	}
 
-	en_wake_ret = enable_irq_wake(prHifInfo->u4IrqId_1);
+	en_wake_ret = irq_wake ? enable_irq_wake(prHifInfo->u4IrqId_1) : 0;
 	if (en_wake_ret)
 		DBGLOG(INIT, INFO, "enable_irq_wake(%u) ERROR(%d)\n",
 				prHifInfo->u4IrqId_1, en_wake_ret);
