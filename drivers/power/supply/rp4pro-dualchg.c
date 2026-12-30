@@ -49,7 +49,10 @@
  * within 40 s and the chip returns to its power-on defaults (VREG 4.208 V,
  * IINDPM kept); every poll outside BULK checks that the SGM is not charging
  * and switches it off again if it is.  Suspend: the SGM is switched off in
- * the PM notifier (before tasks freeze), the MT6360 keeps charging alone.
+ * the PM notifier (before tasks freeze), the MT6360 keeps charging alone, at
+ * 5 V: nothing polls during sleep, so the sink is told 5 V only there too and
+ * the notifier waits up to DC_HV_SLEEP_MS for a 9 V contract to end.  A cable
+ * plugged in during sleep gets 5 V; the first poll after resume allows 9 V.
  *
  * PD 9 V (rp4pro-pd): the sink PDOs of the DT offer 5 V and 9 V (stock's
  * 9 V 2 A), and this driver decides whether the 9 V one may be used; the
@@ -79,6 +82,7 @@
  * keeps it off.
  */
 
+#include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/err.h>
 #include <linux/jiffies.h>
@@ -149,6 +153,8 @@
 #define DC_HV_SHORT_MS		60000	/* a 9 V contract ending by itself this soon ... */
 #define DC_HV_SHORT_MAX		2	/* ... this often within DC_FAULT_WINDOW_MS = fault */
 #define DC_HV_GONE_MS		30000	/* no source this long = unplugged, new session */
+#define DC_HV_SLEEP_MS		2000	/* wait this long for 5 V before a system sleep */
+#define DC_HV_SLEEP_STEP_MS	100
 #define DC_HV_LOCK_MAX		3	/* fallbacks for a fault within ... */
 #define DC_HV_LOCK_WINDOW_MS	3600000	/* ... an hour: no 9 V until reboot / pd_9v write */
 
@@ -464,10 +470,32 @@ static void dc_fault(struct rp4pro_dualchg *dc, const char *why)
 	dc_set(dc, DC_FAULT, why);
 }
 
+/*
+ * REG09 keeps a fault until it is read.  Clear what is left from before this
+ * start (boot, a time with enable=N), or the first poll in BULK takes it for
+ * a new one.  The second read shows what is wrong right now.
+ */
+static const char *dc_clear_history(struct rp4pro_dualchg *dc)
+{
+	u8 old, now;
+
+	if (rp4pro_sgm41513_read_faults(dc->sgm, &old) ||
+	    rp4pro_sgm41513_read_faults(dc->sgm, &now))
+		return "start_reg09_read";
+	if (old)
+		dc_log(dc, "SGM REG09 before the start 0x%02x, now 0x%02x", old, now);
+	dc->reg09 = now;
+	if (now & (DC_R09_WD_FAULT | DC_R09_BOOST_FAULT | DC_R09_CHRG_FAULT | DC_R09_BAT_FAULT))
+		return "start_reg09";
+	return NULL;
+}
+
 static void dc_start(struct rp4pro_dualchg *dc)
 {
-	const char *err = dc_sgm_on(dc);
+	const char *err = dc_clear_history(dc);
 
+	if (!err)
+		err = dc_sgm_on(dc);
 	if (err) {
 		dc_fault(dc, err);
 		return;
@@ -855,6 +883,54 @@ static void dc_suspend_enter(struct rp4pro_dualchg *dc)
 	cancel_delayed_work_sync(&dc->work);
 }
 
+/*
+ * PD 9 V: back to 5 V before a system sleep, as nothing watches a 9 V contract
+ * until resume.  From the PM notifier only, while the port can still
+ * negotiate; polling has stopped.  Does not block the sleep if the source
+ * does not follow: the chips' own limits hold, as on 5 V.
+ */
+static void dc_suspend_5v(struct rp4pro_dualchg *dc)
+{
+	unsigned int waited = 0;
+	struct power_supply *psy;
+	int online, uv;
+
+	mutex_lock(&dc->lock);
+	if (dc->stopped) {
+		mutex_unlock(&dc->lock);
+		return;
+	}
+	/* our own doing: not a 9 V contract that ended by itself */
+	dc->hv_on = false;
+	dc->hv_bad = false;
+	mutex_unlock(&dc->lock);
+
+	for (;;) {
+		/* repeated: a negotiation that could not start is tried again */
+		dc_pd_apply(dc, true);
+		psy = power_supply_get_by_reference(dev_fwnode(dc->dev), "retroid,tcpm-psy");
+		if (IS_ERR_OR_NULL(psy))
+			return;
+		if (dc_psy_int(psy, POWER_SUPPLY_PROP_ONLINE, &online) ||
+		    dc_psy_int(psy, POWER_SUPPLY_PROP_VOLTAGE_MAX, &uv))
+			uv = online = 0;
+		power_supply_put(psy);
+		if (online <= 0 || uv <= DC_VBUS_MAX_UV)
+			break;
+		if (waited >= DC_HV_SLEEP_MS) {
+			dev_warn(dc->dev, "rp4pro-dualchg: still %d uV at suspend\n", uv);
+			return;
+		}
+		msleep(DC_HV_SLEEP_STEP_MS);
+		waited += DC_HV_SLEEP_STEP_MS;
+	}
+	if (waited) {
+		/* let the MT6360 driver follow the new contract */
+		msleep(DC_HV_SLEEP_STEP_MS);
+		dc_log(dc, "PD 9 V: 5 V for the sleep after %u ms", waited);
+	}
+}
+
 static void dc_suspend_exit(struct rp4pro_dualchg *dc)
 {
 	mutex_lock(&dc->lock);
@@ -872,6 +948,7 @@ static int dc_pm_notifier(struct notifier_block *nb, unsigned long event, void *
 	case PM_HIBERNATION_PREPARE:
 	case PM_RESTORE_PREPARE:
 		dc_suspend_enter(dc);
+		dc_suspend_5v(dc);
 		break;
 	case PM_POST_SUSPEND:
 	case PM_POST_HIBERNATION:
